@@ -36,15 +36,15 @@ template <typename T, int D, int V = D>
     const constant float& scale [[buffer(10)]],
     const device bool* bmask [[buffer(11), function_constant(bool_mask)]],
     const device T* fmask [[buffer(12), function_constant(float_mask)]],
-    const constant int& mask_kv_seq_stride
+    const constant int64_t& mask_kv_seq_stride
     [[buffer(13), function_constant(has_mask)]],
-    const constant int& mask_q_seq_stride
+    const constant int64_t& mask_q_seq_stride
     [[buffer(14), function_constant(has_mask)]],
-    const constant int& mask_head_stride
+    const constant int64_t& mask_head_stride
     [[buffer(15), function_constant(has_mask)]],
     const device T* sinks [[buffer(16), function_constant(has_sinks)]],
-    const constant int& num_q_heads
-    [[buffer(17), function_constant(has_sinks)]],
+    const constant int64_t& mask_batch_stride
+    [[buffer(17), function_constant(has_mask)]],
     uint3 tid [[threadgroup_position_in_grid]],
     uint3 tpg [[threadgroups_per_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
@@ -67,24 +67,27 @@ template <typename T, int D, int V = D>
   threadgroup U sum_exp_scores[BN];
 
   // Adjust positions
-  const int q_batch_head_idx = tid.x;
+  const int q_head_idx = tid.x;
   const int q_seq_idx = tid.y;
+  const int batch_idx = tid.z;
+  const int q_batch_head_idx = batch_idx * int(tpg.x) + q_head_idx;
   const int kv_head_idx = q_batch_head_idx / gqa_factor;
   const int kv_seq_idx = simd_gid;
   const int o_offset = q_batch_head_idx * tpg.y + q_seq_idx;
-  const int q_offset =
-      query_transposed ? tpg.x * q_seq_idx + q_batch_head_idx : o_offset;
+  const int q_offset = query_transposed
+      ? int(tpg.z * tpg.x) * q_seq_idx + q_batch_head_idx
+      : o_offset;
   queries += q_offset * D + simd_lid * qk_per_thread;
   keys += kv_head_idx * k_head_stride + simd_gid * k_seq_stride +
       simd_lid * qk_per_thread;
   values += kv_head_idx * v_head_stride + simd_gid * v_seq_stride +
       simd_lid * v_per_thread;
   if (bool_mask) {
-    bmask += q_batch_head_idx * mask_head_stride +
+    bmask += batch_idx * mask_batch_stride + q_head_idx * mask_head_stride +
         kv_seq_idx * mask_kv_seq_stride + q_seq_idx * mask_q_seq_stride;
   }
   if (float_mask) {
-    fmask += q_batch_head_idx * mask_head_stride +
+    fmask += batch_idx * mask_batch_stride + q_head_idx * mask_head_stride +
         kv_seq_idx * mask_kv_seq_stride + q_seq_idx * mask_q_seq_stride;
   }
 
@@ -121,7 +124,7 @@ template <typename T, int D, int V = D>
   U max_score = Limits<U>::finite_min;
   U sum_exp_score = 0;
   if (has_sinks && simd_gid == 0) {
-    max_score = static_cast<U>(sinks[q_batch_head_idx % num_q_heads]);
+    max_score = static_cast<U>(sinks[q_head_idx]);
     sum_exp_score = 1;
   }
 
@@ -226,13 +229,15 @@ template <typename T, int D, int V = D, int TK = (D + V > 512 ? 2 : 4)>
     const constant float& scale [[buffer(12)]],
     const device bool* bmask [[buffer(13), function_constant(bool_mask)]],
     const device T* fmask [[buffer(14), function_constant(float_mask)]],
-    const constant int& mask_kv_seq_stride
+    const constant int64_t& mask_kv_seq_stride
     [[buffer(15), function_constant(has_mask)]],
-    const constant int& mask_q_seq_stride
+    const constant int64_t& mask_q_seq_stride
     [[buffer(16), function_constant(has_mask)]],
-    const constant int& mask_head_stride
+    const constant int64_t& mask_head_stride
     [[buffer(17), function_constant(has_mask)]],
     const device T* sinks [[buffer(18), function_constant(has_sinks)]],
+    const constant int64_t& mask_batch_stride
+    [[buffer(19), function_constant(has_mask)]],
     uint3 tptg [[threads_per_threadgroup]],
     uint3 tidtg [[thread_position_in_threadgroup]],
     uint3 tid [[threadgroup_position_in_grid]],
@@ -277,11 +282,11 @@ template <typename T, int D, int V = D, int TK = (D + V > 512 ? 2 : 4)>
   out +=
       int64_t(o_offset) * blocks * V + block_idx * V + simd_lid * v_per_thread;
   if (bool_mask) {
-    bmask += q_batch_head_idx * mask_head_stride +
+    bmask += batch_idx * mask_batch_stride + q_head_idx * mask_head_stride +
         block_idx * mask_kv_seq_stride + q_seq_idx * mask_q_seq_stride;
   }
   if (float_mask) {
-    fmask += q_batch_head_idx * mask_head_stride +
+    fmask += batch_idx * mask_batch_stride + q_head_idx * mask_head_stride +
         block_idx * mask_kv_seq_stride + q_seq_idx * mask_q_seq_stride;
   }
   sums += int64_t(o_offset) * blocks + block_idx;
@@ -303,7 +308,7 @@ template <typename T, int D, int V = D, int TK = (D + V > 512 ? 2 : 4)>
 
   const int stride_k_tok = blocks * int(k_seq_stride);
   const int stride_v_tok = blocks * int(v_seq_stride);
-  const int stride_mask_tok =
+  const int64_t stride_mask_tok =
       (bool_mask || float_mask) ? blocks * mask_kv_seq_stride : 0;
 
   // For each key

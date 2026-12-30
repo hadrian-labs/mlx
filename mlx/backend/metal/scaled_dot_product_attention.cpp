@@ -753,7 +753,7 @@ bool sdpa_vector(
   size_t v_seq_stride = v.strides()[2];
 
   MTL::Size group_dims(1024, 1, 1);
-  MTL::Size grid_dims(q.shape(0) * q.shape(1), q.shape(2), 1);
+  MTL::Size grid_dims(q.shape(1), q.shape(2), q.shape(0));
 
   bool has_mask = mask.has_value();
   bool bool_mask = has_mask && (*mask).dtype() == bool_;
@@ -809,17 +809,17 @@ bool sdpa_vector(
   if (has_mask) {
     auto& m = *mask;
     compute_encoder.set_input_array(m, 11 + float_mask);
-    int32_t kv_seq_stride = m.shape(3) > 1 ? m.strides(3) : 0;
-    int32_t q_seq_stride = m.shape(2) > 1 ? m.strides(2) : 0;
-    int32_t head_stride =
-        m.shape(1) > 1 ? m.strides(1) : (m.shape(0) > 1 ? m.strides(0) : 0);
+    int64_t kv_seq_stride = m.shape(3) > 1 ? m.strides(3) : 0;
+    int64_t q_seq_stride = m.shape(2) > 1 ? m.strides(2) : 0;
+    int64_t head_stride = m.shape(1) > 1 ? m.strides(1) : 0;
+    int64_t batch_stride = m.shape(0) > 1 ? m.strides(0) : 0;
     compute_encoder.set_bytes(kv_seq_stride, 13);
     compute_encoder.set_bytes(q_seq_stride, 14);
     compute_encoder.set_bytes(head_stride, 15);
+    compute_encoder.set_bytes(batch_stride, 17);
   }
   if (has_sinks) {
     compute_encoder.set_input_array(*sinks, 16);
-    compute_encoder.set_bytes(q.shape(1), 17);
   }
 
   // Launch
@@ -1000,13 +1000,14 @@ void sdpa_vector_2pass(
   if (has_mask) {
     auto& m = *mask;
     compute_encoder.set_input_array(m, 13 + float_mask);
-    int32_t kv_seq_stride = m.shape(3) > 1 ? m.strides(3) : 0;
-    int32_t q_seq_stride = m.shape(2) > 1 ? m.strides(2) : 0;
-    int32_t head_stride =
-        m.shape(1) > 1 ? m.strides(1) : (m.shape(0) > 1 ? m.strides(0) : 0);
+    int64_t kv_seq_stride = m.shape(3) > 1 ? m.strides(3) : 0;
+    int64_t q_seq_stride = m.shape(2) > 1 ? m.strides(2) : 0;
+    int64_t head_stride = m.shape(1) > 1 ? m.strides(1) : 0;
+    int64_t batch_stride = m.shape(0) > 1 ? m.strides(0) : 0;
     compute_encoder.set_bytes(kv_seq_stride, 15);
     compute_encoder.set_bytes(q_seq_stride, 16);
     compute_encoder.set_bytes(head_stride, 17);
+    compute_encoder.set_bytes(batch_stride, 19);
   }
   if (has_sinks) {
     compute_encoder.set_input_array(*sinks, 18);
@@ -2053,16 +2054,7 @@ void ScaledDotProductAttention::eval_gpu(
       o.set_data(compute_encoder.malloc(o.nbytes()));
     }
 
-    auto mask_copy_unless = [&q](const array& arr) {
-      auto& strides = arr.strides();
-      auto& shape = arr.shape();
-      return arr.flags().row_contiguous || q.shape(0) == 1 || q.shape(1) == 1 ||
-          (strides[0] == strides[1] * shape[1]);
-    };
-
-    auto mask = has_arr_mask
-        ? std::optional<array>{copy_unless(mask_copy_unless, inputs[3])}
-        : std::nullopt;
+    auto mask = has_arr_mask ? std::optional<array>{inputs[3]} : std::nullopt;
 
     // We route to the 2 pass fused attention if
     // - The device is large and the sequence length long
