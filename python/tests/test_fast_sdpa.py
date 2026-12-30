@@ -1103,8 +1103,10 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
             (mx.float16, 192, 32, 8, 8),
             (mx.float16, 256, 24, 4, 5),
             (mx.float16, 256, 32, 4, 4),
+            (mx.bfloat16, 192, 32, 8, 8),
             (mx.bfloat16, 256, 24, 4, 5),
             (mx.bfloat16, 256, 32, 4, 4),
+            (mx.float32, 128, 32, 8, 8),
             (mx.float32, 192, 32, 8, 8),
             (mx.float32, 256, 24, 4, 5),
             (mx.float32, 256, 32, 4, 4),
@@ -1317,6 +1319,78 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
             out = mx.fast.scaled_dot_product_attention(q, k, v, scale=0.125, mask=mask)
             ref = mlx_ref_attn(q, k, v, scale=0.125, mask=mask)
             self.assertTrue(mx.allclose(ref, out, atol=1e-4, rtol=1e-4))
+
+    def test_sdpa_vector_batched_mask_strides(self):
+        # The batch and head strides of a mask are independent, e.g. when the
+        # heads share a padding mask.
+        def bool_mask(*shape):
+            return mx.random.uniform(shape=shape) < 0.5
+
+        mx.random.seed(0)
+        B, D = 3, 64
+        scale = D**-0.5
+        padding = mx.array([0, 7, 50]).reshape(B, 1, 1, 1)
+
+        # Short keys use the 1-pass kernel and long keys with GQA the 2-pass one.
+        for (qH, kH), qL, kL in product(((4, 4), (8, 2)), (1, 4), (100, 4100)):
+            q = mx.random.normal((B, qH, qL, D))
+            k = mx.random.normal((B, kH, kL, D))
+            v = mx.random.normal((B, kH, kL, D))
+            masks = {
+                "padding": mx.arange(kL) >= padding,
+                "bool": bool_mask(B, 1, qL, kL),
+                "float": mx.random.normal((B, 1, qL, kL)),
+                "per_head": bool_mask(B, qH, qL, kL),
+                "reversed_batch": bool_mask(B, 1, qL, kL)[::-1],
+                "reversed_keys": bool_mask(B, 1, qL, kL)[..., ::-1],
+                "strided_keys": bool_mask(B, 1, qL, 2 * kL)[..., ::2],
+                "transposed_batch": bool_mask(1, qL, kL, B).transpose(3, 0, 1, 2),
+                "transposed_heads": bool_mask(qH, B, qL, kL).swapaxes(0, 1),
+            }
+            sinks = mx.random.normal((qH,))
+            for (name, mask), s in product(masks.items(), (None, sinks)):
+                with self.subTest(
+                    qH=qH, kH=kH, qL=qL, kL=kL, mask=name, sinks=s is not None
+                ):
+                    out = mx.fast.scaled_dot_product_attention(
+                        q, k, v, scale=scale, mask=mask, sinks=s
+                    )
+                    ref = mlx_ref_attn(q, k, v, scale=scale, mask=mask, sinks=s)
+                    self.assertTrue(mx.allclose(ref, out, atol=1e-4, rtol=1e-4))
+
+    def test_sdpa_vector_batched_transposed_query(self):
+        # With one head, the batch can be transposed with the sequence.
+        mx.random.seed(0)
+        B, qL, kL, D = 3, 4, 100, 64
+        q = mx.random.normal((qL, 1, B, D)).swapaxes(0, 2)
+        k = mx.random.normal((B, 1, kL, D))
+        v = mx.random.normal((B, 1, kL, D))
+        bool_mask = mx.random.uniform(shape=(B, 1, qL, kL)) < 0.5
+        for name, mask in (("none", None), ("causal", "causal"), ("bool", bool_mask)):
+            with self.subTest(mask=name):
+                out = mx.fast.scaled_dot_product_attention(
+                    q, k, v, scale=D**-0.5, mask=mask
+                )
+                ref = mlx_ref_attn(q, k, v, scale=D**-0.5, mask=mask)
+                self.assertTrue(mx.allclose(ref, out, atol=1e-4, rtol=1e-4))
+
+    @unittest.skipIf(not mx.metal.is_available(), "Metal kernel path only")
+    def test_sdpa_vector_broadcast_mask_no_copy(self):
+        # A mask shared by the heads should not be expanded for each head.
+        mx.random.seed(0)
+        B, qH, kH, qL, kL, D = 8, 32, 8, 8, 1000, 64
+        q = mx.random.normal((B, qH, qL, D))
+        k = mx.random.normal((B, kH, kL, D))
+        mask = mx.random.normal((B, 1, qL, kL))
+        mx.eval(q, k, mask)
+
+        active = mx.get_active_memory()
+        mx.reset_peak_memory()
+        out = mx.fast.scaled_dot_product_attention(
+            q, k, k, scale=D**-0.5, mask=mask, stream=mx.gpu
+        )
+        mx.eval(out)
+        self.assertLess(mx.get_peak_memory() - active, qH * mask.nbytes // 2)
 
     def test_sdpa_promote_mask(self):
         mask = mx.array(2.0, mx.bfloat16)

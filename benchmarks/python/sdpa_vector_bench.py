@@ -6,7 +6,9 @@ Run the same command after building the PR parent and head revisions:
 
 The default shapes select the generic ``sdpa_vector_2pass_1`` kernel. Use
 ``--shape QH,KVH,CTX,D`` to benchmark additional shapes and ``--dtype`` to
-select the dtypes (default: float16, bfloat16 and float32).
+select the dtypes (default: float16, bfloat16 and float32). Use ``--batch``
+with ``--mask`` to benchmark batched decode with a padding mask that is shared
+by the heads.
 """
 
 import argparse
@@ -56,7 +58,18 @@ def parse_shape(value):
     return shape
 
 
-def kernel_path(q_heads, kv_heads, context, head_dim, architecture):
+def make_mask(kind, batch, context, dtype):
+    if kind == "none":
+        return None
+    # Left pad each sequence by a different amount.
+    padding = mx.arange(batch).reshape(batch, 1, 1, 1)
+    mask = mx.arange(context) >= padding
+    if kind == "float":
+        mask = mx.where(mask, mx.array(0, dtype), mx.array(-math.inf, dtype))
+    return mask
+
+
+def kernel_path(q_heads, kv_heads, context, head_dim, architecture, masked):
     gqa = q_heads // kv_heads
     device_class = architecture[-1] if architecture else ""
     uses_two_pass = (device_class in ("d", "s") and context >= 1024) or (
@@ -68,31 +81,36 @@ def kernel_path(q_heads, kv_heads, context, head_dim, architecture):
     specialized_gqa = (gqa == 8 and head_dim in (64, 128)) or (
         gqa in (12, 16) and head_dim == 128
     )
-    if specialized_gqa and context >= 8192:
+    if specialized_gqa and context >= 8192 and not masked:
         return "gqa-specialized"
     return "generic-2pass"
 
 
-def reference_sdpa(q, k, v, scale):
+def reference_sdpa(q, k, v, scale, mask):
     n_repeats = q.shape[1] // k.shape[1]
     if n_repeats > 1:
         k = mx.repeat(k, n_repeats, axis=1)
         v = mx.repeat(v, n_repeats, axis=1)
     scores = (q @ mx.swapaxes(k, -1, -2)) * scale
+    if mask is not None:
+        if mask.dtype == mx.bool_:
+            scores = mx.where(mask, scores, mx.array(-math.inf, scores.dtype))
+        else:
+            scores = scores + mask
     probabilities = mx.softmax(scores.astype(mx.float32), axis=-1).astype(q.dtype)
     return probabilities @ v
 
 
-def run_chain(q, k, v, scale, chain):
+def run_chain(q, k, v, scale, mask, chain):
     out = q
     for _ in range(chain):
-        out = mx.fast.scaled_dot_product_attention(out, k, v, scale=scale)
+        out = mx.fast.scaled_dot_product_attention(out, k, v, scale=scale, mask=mask)
     mx.eval(out)
 
 
-def measure(q, k, v, scale, chain, warmup, iterations, rounds):
+def measure(q, k, v, scale, mask, chain, warmup, iterations, rounds):
     for _ in range(warmup):
-        run_chain(q, k, v, scale, chain)
+        run_chain(q, k, v, scale, mask, chain)
 
     round_medians = []
     best = math.inf
@@ -100,7 +118,7 @@ def measure(q, k, v, scale, chain, warmup, iterations, rounds):
         samples = []
         for _ in range(iterations):
             start = time.perf_counter_ns()
-            run_chain(q, k, v, scale, chain)
+            run_chain(q, k, v, scale, mask, chain)
             elapsed = (time.perf_counter_ns() - start) * 1e-9 / chain
             samples.append(elapsed)
         best = min(best, min(samples))
@@ -119,13 +137,14 @@ def benchmark_shape(shape, dtype, args, architecture):
     scale = 1.0 / math.sqrt(head_dim)
 
     mx.random.seed(args.seed)
-    q = mx.random.normal((1, q_heads, 1, head_dim)).astype(dtype)
-    k = mx.random.normal((1, kv_heads, context, head_dim)).astype(dtype)
-    v = mx.random.normal((1, kv_heads, context, head_dim)).astype(dtype)
-    mx.eval(q, k, v)
+    q = mx.random.normal((args.batch, q_heads, 1, head_dim)).astype(dtype)
+    k = mx.random.normal((args.batch, kv_heads, context, head_dim)).astype(dtype)
+    v = mx.random.normal((args.batch, kv_heads, context, head_dim)).astype(dtype)
+    mask = make_mask(args.mask, args.batch, context, dtype)
+    mx.eval(q, k, v, mask)
 
-    actual = mx.fast.scaled_dot_product_attention(q, k, v, scale=scale)
-    expected = reference_sdpa(q, k, v, scale)
+    actual = mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask)
+    expected = reference_sdpa(q, k, v, scale, mask)
     mx.eval(actual, expected)
     error = mx.abs(actual.astype(mx.float32) - expected.astype(mx.float32))
     max_abs_error = error.max().item()
@@ -136,6 +155,7 @@ def benchmark_shape(shape, dtype, args, architecture):
         k,
         v,
         scale,
+        mask,
         args.chain,
         args.warmup,
         args.iterations,
@@ -146,12 +166,12 @@ def benchmark_shape(shape, dtype, args, architecture):
     # and one V head. This is intentionally called logical bandwidth because
     # shared KV heads can be served from cache on GQA shapes.
     itemsize = dtype.size
-    logical_bytes = q_heads * context * head_dim * itemsize * 2
+    logical_bytes = args.batch * q_heads * context * head_dim * itemsize * 2
     logical_gbps = logical_bytes / median / 1e9
 
     return {
         "gqa": q_heads // kv_heads,
-        "path": kernel_path(*shape, architecture),
+        "path": kernel_path(*shape, architecture, mask is not None),
         "best_us": best * 1e6,
         "median_us": median * 1e6,
         "median_low_us": median_low * 1e6,
@@ -181,6 +201,8 @@ def main():
         choices=DEFAULT_DTYPES,
         help="dtype to benchmark; may be repeated",
     )
+    parser.add_argument("--batch", type=int, default=1)
+    parser.add_argument("--mask", choices=("none", "bool", "float"), default="none")
     parser.add_argument("--chain", type=int, default=8)
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--iterations", type=int, default=30)
@@ -199,7 +221,7 @@ def main():
     print(
         f"chain={args.chain} warmup={args.warmup} "
         f"iterations={args.iterations} rounds={args.rounds} "
-        f"dtypes={','.join(dtypes)}"
+        f"dtypes={','.join(dtypes)} batch={args.batch} mask={args.mask}"
     )
     print(
         f"{'dtype':>8} {'QH':>3} {'KVH':>3} {'GQA':>3} {'CTX':>6} {'D':>3} "
