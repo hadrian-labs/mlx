@@ -720,6 +720,44 @@ int visible_keys(int N, int qL, int window_size, bool do_causal) {
   return std::min<int64_t>(N, span + qL - 1);
 }
 
+// Experiment switches for array masks, see m2_check/lab.py
+struct MaskLab {
+  bool enabled = false;
+  bool split = false;
+  bool wide = false;
+  int loop = 0;
+  int batch_stride = 0;
+  int64_t strides[4] = {0, 0, 0, 0};
+
+  explicit MaskLab(const std::optional<array>& mask) {
+    if (!mask) {
+      return;
+    }
+    // Bit 0: share the mask, bit 1: 64-bit start, bits 2-3: loop, bit 4: use
+    // the 64-bit start only if the mask needs it.
+    int lab = config::get("MLX_SDPA_MASK_LAB", 0);
+    enabled = lab != 0;
+    split = lab & 1;
+    loop = (lab >> 2) & 3;
+    int64_t span = 0;
+    for (int i = 0; i < 4; i++) {
+      strides[i] = mask->shape(i) > 1 ? mask->strides(i) : 0;
+      span += std::abs(strides[i]) * (mask->shape(i) - 1);
+    }
+    wide = (lab & 2) || ((lab & 17) && span > INT32_MAX);
+    batch_stride = strides[0];
+  }
+
+  void update(metal::MTLFCList& func_consts, std::string& hash_name) const {
+    if (enabled) {
+      func_consts.emplace_back(&split, MTL::DataType::DataTypeBool, 28);
+      func_consts.emplace_back(&wide, MTL::DataType::DataTypeBool, 29);
+      func_consts.emplace_back(&loop, MTL::DataType::DataTypeInt, 30);
+      concatenate(hash_name, "_lab", split, wide, loop);
+    }
+  }
+};
+
 bool sdpa_vector(
     const Stream& s,
     metal::Device& d,
@@ -732,12 +770,13 @@ bool sdpa_vector(
     int window_size,
     const std::optional<array>& mask,
     const std::optional<array>& sinks) {
+  MaskLab lab(mask);
   // Set the kernel name
   std::string kname;
   kname.reserve(64);
   concatenate(
       kname,
-      "sdpa_vector_",
+      lab.enabled ? "sdpa_vector_lab_" : "sdpa_vector_",
       get_type_string(q.dtype()),
       '_',
       q.shape(-1),
@@ -783,6 +822,7 @@ bool sdpa_vector(
   } else {
     hash_name += "_nw";
   }
+  lab.update(func_consts, hash_name);
 
   // Get the kernel
   auto& compute_encoder = metal::get_command_encoder(s);
@@ -815,10 +855,19 @@ bool sdpa_vector(
         m.shape(1) > 1 ? m.strides(1) : (m.shape(0) > 1 ? m.strides(0) : 0);
     compute_encoder.set_bytes(kv_seq_stride, 13);
     compute_encoder.set_bytes(q_seq_stride, 14);
+    if (lab.split) {
+      head_stride = lab.strides[1];
+      compute_encoder.set_bytes(lab.batch_stride, 18);
+    }
+    if (lab.wide) {
+      compute_encoder.set_bytes(lab.strides, 4, 19);
+    }
     compute_encoder.set_bytes(head_stride, 15);
   }
   if (has_sinks) {
     compute_encoder.set_input_array(*sinks, 16);
+  }
+  if (has_sinks || lab.split || lab.wide) {
     compute_encoder.set_bytes(q.shape(1), 17);
   }
 
@@ -839,10 +888,11 @@ void sdpa_vector_2pass(
     int window_size,
     const std::optional<array>& mask,
     const std::optional<array>& sinks) {
+  MaskLab lab(mask);
   // Set the kernel name
   std::string kname;
   kname.reserve(64);
-  kname += "sdpa_vector_2pass_1";
+  kname += lab.enabled ? "sdpa_vector_2pass_1_lab" : "sdpa_vector_2pass_1";
   int gqa_factor = q.shape(1) / k.shape(1);
   bool gqa_dims =
       (gqa_factor == 8 && (q.shape(-1) == 64 || q.shape(-1) == 128)) ||
@@ -966,6 +1016,7 @@ void sdpa_vector_2pass(
   } else {
     hash_name += "_nw";
   }
+  lab.update(func_consts, hash_name);
 
   // Get the kernel
   auto kernel = d.get_kernel(kname, hash_name, func_consts);
@@ -1006,6 +1057,13 @@ void sdpa_vector_2pass(
         m.shape(1) > 1 ? m.strides(1) : (m.shape(0) > 1 ? m.strides(0) : 0);
     compute_encoder.set_bytes(kv_seq_stride, 15);
     compute_encoder.set_bytes(q_seq_stride, 16);
+    if (lab.split) {
+      head_stride = lab.strides[1];
+      compute_encoder.set_bytes(lab.batch_stride, 19);
+    }
+    if (lab.wide) {
+      compute_encoder.set_bytes(lab.strides, 4, 20);
+    }
     compute_encoder.set_bytes(head_stride, 17);
   }
   if (has_sinks) {
@@ -2057,7 +2115,8 @@ void ScaledDotProductAttention::eval_gpu(
       auto& strides = arr.strides();
       auto& shape = arr.shape();
       return arr.flags().row_contiguous || q.shape(0) == 1 || q.shape(1) == 1 ||
-          (strides[0] == strides[1] * shape[1]);
+          (strides[0] == strides[1] * shape[1]) ||
+          (config::get("MLX_SDPA_MASK_LAB", 0) & 1);
     };
 
     auto mask = has_arr_mask

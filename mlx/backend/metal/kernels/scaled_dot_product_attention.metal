@@ -4,6 +4,7 @@
 #include "mlx/backend/metal/kernels/utils.h"
 #include "mlx/backend/metal/kernels/sdpa_blocked.h"
 #include "mlx/backend/metal/kernels/sdpa_vector.h"
+#include "mlx/backend/metal/kernels/sdpa_vector_lab.h"
 
 using namespace metal;
 
@@ -116,4 +117,33 @@ instantiate_sdpa_vector_tk1(float, 512)
 instantiate_sdpa_split_reduce_heads(float)
 instantiate_sdpa_split_reduce_heads(bfloat16_t)
 instantiate_sdpa_split_reduce_heads(float16_t)
+#define instantiate_sdpa_lab(type, qk_dim, value_dim)              \
+  instantiate_kernel(                                              \
+      "sdpa_vector_lab_" #type "_" #qk_dim "_" #value_dim,         \
+      sdpa_vector_lab, type, qk_dim, value_dim)                    \
+  instantiate_kernel(                                              \
+      "sdpa_vector_2pass_1_lab_" #type "_" #qk_dim "_" #value_dim, \
+      sdpa_vector_2pass_1_lab, type, qk_dim, value_dim)
+
+#define instantiate_sdpa_lab_tk1(type, dim)                        \
+  instantiate_kernel(                                              \
+      "sdpa_vector_2pass_1_lab_" #type "_" #dim "_" #dim "_tk1",   \
+      sdpa_vector_2pass_1_lab, type, dim, dim, 1)
+
+#define instantiate_sdpa_lab_heads(type) \
+  instantiate_sdpa_lab(type, 64, 64)     \
+  instantiate_sdpa_lab(type, 96, 64)     \
+  instantiate_sdpa_lab(type, 96, 96)     \
+  instantiate_sdpa_lab(type, 128, 128)   \
+  instantiate_sdpa_lab(type, 192, 128)   \
+  instantiate_sdpa_lab(type, 192, 192)   \
+  instantiate_sdpa_lab(type, 256, 256)   \
+  instantiate_sdpa_lab(type, 512, 512)   \
+  instantiate_sdpa_lab_tk1(type, 256)    \
+  instantiate_sdpa_lab_tk1(type, 512)
+
+instantiate_sdpa_lab_heads(float)
+instantiate_sdpa_lab_heads(bfloat16_t)
+instantiate_sdpa_lab_heads(float16_t)
+instantiate_sdpa_lab_tk1(float, 192)
 // clang-format on
