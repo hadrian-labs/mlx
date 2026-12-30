@@ -13,6 +13,7 @@ constant bool has_sinks [[function_constant(25)]];
 constant int blocks [[function_constant(26)]];
 constant int window_size [[function_constant(27)]];
 constant bool has_window = window_size > 0;
+constant bool has_mask_or_sinks = has_mask || has_sinks;
 
 // Visible keys [lo, hi) of the query at position pos
 METAL_FUNC int2 window_range(int pos, int N) {
@@ -43,8 +44,10 @@ template <typename T, int D, int V = D>
     const constant int64_t& mask_head_stride
     [[buffer(15), function_constant(has_mask)]],
     const device T* sinks [[buffer(16), function_constant(has_sinks)]],
+    const constant int& num_q_heads
+    [[buffer(17), function_constant(has_mask_or_sinks)]],
     const constant int64_t& mask_batch_stride
-    [[buffer(17), function_constant(has_mask)]],
+    [[buffer(18), function_constant(has_mask)]],
     uint3 tid [[threadgroup_position_in_grid]],
     uint3 tpg [[threadgroups_per_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
@@ -67,29 +70,32 @@ template <typename T, int D, int V = D>
   threadgroup U sum_exp_scores[BN];
 
   // Adjust positions
-  const int q_head_idx = tid.x;
+  const int q_batch_head_idx = tid.x;
   const int q_seq_idx = tid.y;
-  const int batch_idx = tid.z;
-  const int q_batch_head_idx = batch_idx * int(tpg.x) + q_head_idx;
   const int kv_head_idx = q_batch_head_idx / gqa_factor;
   const int kv_seq_idx = simd_gid;
   const int o_offset = q_batch_head_idx * tpg.y + q_seq_idx;
-  const int q_offset = query_transposed
-      ? int(tpg.z * tpg.x) * q_seq_idx + q_batch_head_idx
-      : o_offset;
+  const int q_offset =
+      query_transposed ? tpg.x * q_seq_idx + q_batch_head_idx : o_offset;
   queries += q_offset * D + simd_lid * qk_per_thread;
   keys += kv_head_idx * k_head_stride + simd_gid * k_seq_stride +
       simd_lid * qk_per_thread;
   values += kv_head_idx * v_head_stride + simd_gid * v_seq_stride +
       simd_lid * v_per_thread;
-  if (bool_mask) {
-    bmask += batch_idx * mask_batch_stride + q_head_idx * mask_head_stride +
+  if (has_mask) {
+    // The offset can exceed 32 bits but the stride between keys does not.
+    const int64_t mask_offset =
+        (q_batch_head_idx / num_q_heads) * mask_batch_stride +
+        (q_batch_head_idx % num_q_heads) * mask_head_stride +
         kv_seq_idx * mask_kv_seq_stride + q_seq_idx * mask_q_seq_stride;
+    if (bool_mask) {
+      bmask += mask_offset;
+    }
+    if (float_mask) {
+      fmask += mask_offset;
+    }
   }
-  if (float_mask) {
-    fmask += batch_idx * mask_batch_stride + q_head_idx * mask_head_stride +
-        kv_seq_idx * mask_kv_seq_stride + q_seq_idx * mask_q_seq_stride;
-  }
+  const int inner_mask_stride = has_mask ? BN * int(mask_kv_seq_stride) : 0;
 
   out += o_offset * V + simd_gid * v_per_thread;
 
@@ -124,7 +130,7 @@ template <typename T, int D, int V = D>
   U max_score = Limits<U>::finite_min;
   U sum_exp_score = 0;
   if (has_sinks && simd_gid == 0) {
-    max_score = static_cast<U>(sinks[q_head_idx]);
+    max_score = static_cast<U>(sinks[q_batch_head_idx % num_q_heads]);
     sum_exp_score = 1;
   }
 
@@ -175,10 +181,10 @@ template <typename T, int D, int V = D>
     keys += inner_k_stride;
     values += inner_v_stride;
     if (bool_mask) {
-      bmask += BN * mask_kv_seq_stride;
+      bmask += inner_mask_stride;
     }
     if (float_mask) {
-      fmask += BN * mask_kv_seq_stride;
+      fmask += inner_mask_stride;
     }
   }
 
@@ -281,13 +287,17 @@ template <typename T, int D, int V = D, int TK = (D + V > 512 ? 2 : 4)>
       simd_lid * v_per_thread;
   out +=
       int64_t(o_offset) * blocks * V + block_idx * V + simd_lid * v_per_thread;
-  if (bool_mask) {
-    bmask += batch_idx * mask_batch_stride + q_head_idx * mask_head_stride +
-        block_idx * mask_kv_seq_stride + q_seq_idx * mask_q_seq_stride;
-  }
-  if (float_mask) {
-    fmask += batch_idx * mask_batch_stride + q_head_idx * mask_head_stride +
-        block_idx * mask_kv_seq_stride + q_seq_idx * mask_q_seq_stride;
+  if (has_mask) {
+    // The offset can exceed 32 bits but the stride between keys does not.
+    const int64_t mask_offset = batch_idx * mask_batch_stride +
+        q_head_idx * mask_head_stride + block_idx * mask_kv_seq_stride +
+        q_seq_idx * mask_q_seq_stride;
+    if (bool_mask) {
+      bmask += mask_offset;
+    }
+    if (float_mask) {
+      fmask += mask_offset;
+    }
   }
   sums += int64_t(o_offset) * blocks + block_idx;
   maxs += int64_t(o_offset) * blocks + block_idx;
@@ -308,8 +318,7 @@ template <typename T, int D, int V = D, int TK = (D + V > 512 ? 2 : 4)>
 
   const int stride_k_tok = blocks * int(k_seq_stride);
   const int stride_v_tok = blocks * int(v_seq_stride);
-  const int64_t stride_mask_tok =
-      (bool_mask || float_mask) ? blocks * mask_kv_seq_stride : 0;
+  const int stride_mask_tok = has_mask ? blocks * int(mask_kv_seq_stride) : 0;
 
   // For each key
   int i = block_idx;

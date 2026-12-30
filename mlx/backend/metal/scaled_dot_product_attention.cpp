@@ -753,7 +753,7 @@ bool sdpa_vector(
   size_t v_seq_stride = v.strides()[2];
 
   MTL::Size group_dims(1024, 1, 1);
-  MTL::Size grid_dims(q.shape(1), q.shape(2), q.shape(0));
+  MTL::Size grid_dims(q.shape(0) * q.shape(1), q.shape(2), 1);
 
   bool has_mask = mask.has_value();
   bool bool_mask = has_mask && (*mask).dtype() == bool_;
@@ -816,10 +816,13 @@ bool sdpa_vector(
     compute_encoder.set_bytes(kv_seq_stride, 13);
     compute_encoder.set_bytes(q_seq_stride, 14);
     compute_encoder.set_bytes(head_stride, 15);
-    compute_encoder.set_bytes(batch_stride, 17);
+    compute_encoder.set_bytes(batch_stride, 18);
   }
   if (has_sinks) {
     compute_encoder.set_input_array(*sinks, 16);
+  }
+  if (has_mask || has_sinks) {
+    compute_encoder.set_bytes(q.shape(1), 17);
   }
 
   // Launch
@@ -2054,7 +2057,15 @@ void ScaledDotProductAttention::eval_gpu(
       o.set_data(compute_encoder.malloc(o.nbytes()));
     }
 
-    auto mask = has_arr_mask ? std::optional<array>{inputs[3]} : std::nullopt;
+    // The kernels move between keys with 32-bit strides, and take steps of at
+    // most 4 * 1024 keys.
+    auto mask_copy_unless = [](const array& arr) {
+      return std::abs(arr.strides(3)) <= INT32_MAX / 4096;
+    };
+
+    auto mask = has_arr_mask
+        ? std::optional<array>{copy_unless(mask_copy_unless, inputs[3])}
+        : std::nullopt;
 
     // We route to the 2 pass fused attention if
     // - The device is large and the sequence length long
